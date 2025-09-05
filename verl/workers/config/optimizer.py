@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional,Tuple
 
 from omegaconf import MISSING
 
@@ -33,12 +33,13 @@ class OptimizerConfig(BaseConfig):
         weight_decay (float): Weight decay factor.
         lr_warmup_steps (Optional[int]): Number of warmup steps; None delegates to lr_warmup_steps_ratio.
     """
-
+    name: str = 'AdamW'
     lr: float = MISSING
     lr_warmup_steps_ratio: float = 0.0
     total_training_steps: int = -1
     weight_decay: float = 0.01
     lr_warmup_steps: Optional[int] = -1
+    betas: Tuple[float, float] = (0.9, 0.999)
 
     def __post_init__(self):
         assert self.lr != MISSING

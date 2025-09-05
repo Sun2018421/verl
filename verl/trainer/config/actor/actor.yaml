@@ -109,7 +109,7 @@ checkpoint:
 
 # optimizer configs
 optim:
-
+  name: AdamW
   # Learning rate
   lr: 1e-6
 
@@ -121,6 +121,9 @@ optim:
 
   # Weight decay
   weight_decay: 0.01
+  
+  # betas
+  betas: [0.9, 0.999]
 
   # Prioritized. None, 0 or Negative values mean delegating to lr_warmup_steps_ratio.
   lr_warmup_steps: -1
@@ -207,3 +210,11 @@ profiler:
 
       # Stack trace depth for memory allocations
       stack_depth: ${oc.select:global_profiler.global_tool_config.torch_memory.stack_depth,32}
+
+# # ======================= hessian analysis===================================
+# hessian_analysis:
+#   enable: True
+#   logging_interval: 10 # step 来估计hessian
+#   num_samples: 100 # hutchison 采样次数
+#   output_dir: './outputs/hessian_analysis'
+#   # target_layers:

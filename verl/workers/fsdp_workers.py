@@ -78,6 +78,9 @@ from verl.utils.py_functional import convert_to_regular_types
 from verl.workers.config import FSDPCriticConfig, FSDPEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout.rollout_worker import RolloutWorker
 from verl.workers.sharding_manager.fsdp_ulysses import FSDPUlyssesShardingManager
+# add experimental optimizer
+from verl.workers.cutom_optim import AdamS, Lion, Muon
+# from verl.workers.hessian_tools import HutchinsonDiagonalEstimator, save_and_visualize_hessian_diagonals
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -468,12 +471,50 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if role == "actor" and optim_config is not None:
             from verl.utils.torch_functional import get_constant_schedule_with_warmup, get_cosine_schedule_with_warmup
 
-            actor_optimizer = optim.AdamW(
-                actor_module_fsdp.parameters(),
-                lr=optim_config.lr,
-                betas=optim_config.get("betas", (0.9, 0.999)),
-                weight_decay=optim_config.get("weight_decay", 1e-2),
-            )
+            optim_name = optim_config.get('name','AdamW')
+            if optim_name == 'AdamW':
+                actor_optimizer = optim.AdamW(
+                    actor_module_fsdp.parameters(),
+                    lr=optim_config.lr,
+                    betas=optim_config.get("betas", (0.9, 0.999)),
+                    weight_decay=optim_config.get("weight_decay", 1e-2),
+                )
+            elif optim_name == 'Muon':
+                muon_params = [
+                    p
+                    for name, p in actor_module_fsdp.named_parameters()
+                    if p.ndim >= 2 and "embed_tokens" not in name and "lm_head" not in name
+                ]
+                adamw_params = [
+                    p
+                    for name, p in actor_module_fsdp.named_parameters()
+                    if not (
+                        p.ndim >= 2 and "embed_tokens" not in name and "lm_head" not in name
+                    )
+                    ]                
+                actor_optimizer = Muon(
+                    lr=optim_config.lr,
+                    adamw_betas=optim_config.get("betas", (0.9, 0.999)),
+                    weight_decay=optim_config.get("weight_decay", 1e-2),
+                    muon_params=muon_params,
+                    adamw_params=adamw_params
+                )        
+            elif optim_name == 'AdamS':
+                actor_optimizer = AdamS(
+                    actor_module_fsdp.parameters(),
+                    lr=optim_config.lr,
+                    betas=optim_config.get("betas", (0.9, 0.999)),
+                    weight_decay=optim_config.get("weight_decay", 1e-2),
+                )
+            elif optim_name == 'Lion':
+                actor_optimizer = Lion(
+                    actor_module_fsdp.parameters(),
+                    lr=optim_config.lr,
+                    betas=optim_config.get("betas", (0.95, 0.98)),
+                    weight_decay=optim_config.get("weight_decay", 1e-1),
+                )
+            else: 
+                raise NotImplementedError(f"Optimizer {optim_name} is not implemented")
 
             total_steps = optim_config.get("total_training_steps", 0)
             num_warmup_steps = int(optim_config.get("lr_warmup_steps", -1))
@@ -1776,3 +1817,178 @@ class AsyncActorRolloutRefWorker(ActorRolloutRefWorker):
         await self.rollout.sleep()
         # return something to block the caller
         return True
+
+# ========================================HVP related=====================================================
+# 修改ActorRolloutRefWorker类，添加Hutchinson估计功能
+# class ActorRolloutRefWorkerWithHessian(ActorRolloutRefWorker):
+#     """扩展原始Worker类,添加Hessian对角估计功能"""
+    
+#     def __init__(self, config: DictConfig, role: str, **kwargs):
+#         super().__init__(config, role, **kwargs)
+        
+#         # 初始化Hutchinson估计器
+#         hessian_config = config.get("hessian_analysis", {})
+#         self.enable_hessian_analysis = hessian_config.get("enabled", False)
+#         self.hessian_estimator = None
+#         self.hessian_logging_interval = hessian_config.get("logging_interval", 10)
+#         self.hessian_num_samples = hessian_config.get("num_samples", 100)
+#         self.hessian_target_layers = hessian_config.get("target_layers", None)
+#         self.hessian_step_counter = 0
+        
+#         if self.enable_hessian_analysis and self._is_actor:
+#             self.hessian_estimator = HutchinsonDiagonalEstimator(
+#                 num_samples=self.hessian_num_samples,
+#                 enable_logging=True
+#             )
+#             if self.rank == 0:
+#                 print(f"Enabled Hessian diagonal analysis with {self.hessian_num_samples} samples")
+
+#     def _get_unwrapped_model(self):
+#         """获取去掉FSDP包装的原始模型"""
+#         if hasattr(self.actor_module_fsdp, '_fsdp_wrapped_module'):
+#             return self.actor_module_fsdp._fsdp_wrapped_module
+#         elif hasattr(self.actor_module_fsdp, 'module'):
+#             return self.actor_module_fsdp.module
+#         else:
+#             return self.actor_module_fsdp
+    
+#     def _compute_ppo_loss_for_hessian(self, data: DataProto):
+#         """
+#         一个简化的PPO损失计算函数，专门用于Hessian分析。
+#         注意：这个函数只用于计算损失值以生成计算图，不用于反向传播更新。
+#         它应该尽可能模拟真实训练中的损失函数。
+#         """
+#         # 确保数据在正确的设备上
+#         data = data.to(get_device_id())
+
+#         # 获取 actor 的前向传播结果
+#         log_prob, _, entropy = self.actor.actor_module(
+#             input_ids=data.batch["input_ids"],
+#             attention_mask=data.batch["attention_mask"],
+#             position_ids=data.batch["position_ids"],
+#         )
+#         # 从 DataProto 中获取需要的数据
+#         old_log_probs = data.batch["old_log_probs"]
+#         advantages = data.batch["advantages"]
+#         # 计算策略损失 (Policy Loss)
+#         ratio = torch.exp(log_prob - old_log_probs)
+#         policy_loss_1 = advantages * ratio
+#         policy_loss_2 = advantages * torch.clamp(
+#             ratio,
+#             1.0 - self.config.actor.clip_ratio,
+#             1.0 + self.config.actor.clip_ratio,
+#         )
+#         policy_loss = -torch.min(policy_loss_1, policy_loss_2).mean()
+#         # 计算熵损失 (Entropy Loss)
+#         entropy_loss = -self.config.actor.entropy_coef * entropy.mean()
+#         # 总损失
+#         total_loss = policy_loss + entropy_loss
+#         return total_loss
+
+#     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+#     @DistProfiler.annotate(color="red", role="actor_update")
+#     def update_actor(self, data: DataProto):
+#         assert self._is_actor
+#         if self._is_offload_param:
+#             load_fsdp_model_to_gpu(self.actor_module_fsdp)
+#         if self._is_offload_optimizer:
+#             load_fsdp_optimizer(optimizer=self.actor_optimizer, device_id=get_device_id())
+
+#         with self.ulysses_sharding_manager:
+#             data = data.to("cpu")  # data will to device with each micro batch on actor.update_policy
+
+#             # =================== Hessian分析代码开始 ===================
+#             hessian_metrics = {}
+            
+#             if (self.enable_hessian_analysis and 
+#                 self.hessian_estimator is not None and 
+#                 self.hessian_step_counter % self.hessian_logging_interval == 0):
+                
+#                 try:
+#                     if self.rank == 0:
+#                         logger.info(f"Computing Hessian diagonal at step {self.hessian_step_counter}")
+                    
+#                     # 计算用于Hessian分析的损失
+#                     with Timer(name="hessian_analysis", logger=None) as hessian_timer:
+#                         # 确保模型在训练模式
+#                         self.actor_module_fsdp.train()
+                        
+#                         # 计算损失（需要保留计算图）
+#                         analysis_loss = self._compute_ppo_loss_for_hessian(data)
+                        
+#                         # 获取要分析的模型（去掉FSDP包装）
+#                         if hasattr(self.actor_module_fsdp, '_fsdp_wrapped_module'):
+#                             analysis_model = self.actor_module_fsdp._fsdp_wrapped_module
+#                         else:
+#                             analysis_model = self.actor_module_fsdp
+                        
+#                         # 计算各层的Hessian对角估计
+#                         layer_diagonal_estimates = self.hessian_estimator.estimate_model_diagonal_by_layers(
+#                             loss=analysis_loss,
+#                             model=analysis_model,
+#                             target_layer_types=self.hessian_target_layers
+#                         )
+                        
+#                         # 只有 rank 0 需要保存和可视化
+#                         if self.rank == 0 and layer_diagonal_estimates:
+#                             # 计算统计信息
+#                             diagonal_stats = self.hessian_estimator.compute_diagonal_statistics(layer_diagonal_estimates)
+                            
+#                             # 添加到指标中
+#                             for key, value in diagonal_stats.items():
+#                                 hessian_metrics[f"hessian/{key}"] = value
+                            
+#                             # 保存和可视化
+#                             save_and_visualize_hessian_diagonals(
+#                                 layer_estimates=layer_diagonal_estimates,
+#                                 output_dir=self.hessian_output_dir,
+#                                 step=self.hessian_step_counter
+#                             )
+                        
+#                         # 添加到指标中
+#                         for key, value in diagonal_stats.items():
+#                             hessian_metrics[f"hessian/{key}"] = value
+                        
+#                         # 添加计算时间
+#                         hessian_metrics["hessian/computation_time"] = hessian_timer.last
+                        
+#                         if self.rank == 0:
+#                             logger.info(f"Hessian analysis completed in {hessian_timer.last:.2f}s")
+                            
+#                 except Exception as e:
+#                     if self.rank == 0:
+#                         logger.warning(f"Hessian analysis failed: {e}")
+#                     hessian_metrics["hessian/computation_failed"] = 1.0
+            
+#             self.hessian_step_counter += 1
+#             # =================== Hessian分析代码结束 ===================
+#             # perform training
+#             with Timer(name="update_policy", logger=None) as timer:
+#                 metrics = self.actor.update_policy(data=data)
+#             delta_time = timer.last
+#             global_num_tokens = data.meta_info["global_token_num"]
+#             estimated_flops, promised_flops = self.flops_counter.estimate_flops(global_num_tokens, delta_time)
+#             metrics["perf/mfu/actor"] = (
+#                 estimated_flops * self.config.actor.ppo_epochs / promised_flops / self.world_size
+#             )
+#             metrics["perf/max_memory_allocated_gb"] = get_torch_device().max_memory_allocated() / (1024**3)
+#             metrics["perf/max_memory_reserved_gb"] = get_torch_device().max_memory_reserved() / (1024**3)
+#             metrics["perf/cpu_memory_used_gb"] = psutil.virtual_memory().used / (1024**3)
+
+#             lr = self.actor_lr_scheduler.get_last_lr()[0]
+#             metrics["actor/lr"] = lr
+#             self.actor_lr_scheduler.step()
+
+#             # TODO: here, we should return all metrics
+#             output = DataProto(meta_info={"metrics": metrics})
+
+#             output = output.to("cpu")
+
+#         if self._is_offload_param:
+#             offload_fsdp_model_to_cpu(self.actor_module_fsdp)
+#             log_gpu_memory_usage("After offload actor model during update_actor", logger=logger)
+#         if self._is_offload_optimizer:
+#             offload_fsdp_optimizer(optimizer=self.actor_optimizer)
+#             log_gpu_memory_usage("After offload actor optimizer during update_actor", logger=logger)
+
+#         return output
